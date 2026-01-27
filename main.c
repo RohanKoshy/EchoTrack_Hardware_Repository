@@ -1,11 +1,15 @@
 #include <stdio.h>
 #include "NuMicro.h"
 #include "config.h"
+#include "vcom_serial.h"
 
 #define AUDIO_FS_HZ     48000U //change based on wanted sampling speed. Original was 48000U
 #define BUFF_LEN_1        64  
-#define MAX_CAPTURE_SECONDS		5
-#define CAPTURE_SAMPLES		(AUDIO_FS_HZ*MAX_CAPTURE_SECONDS)
+
+#define USB_FRAME_BYTES   (BUFF_LEN_1 * 3)
+
+static uint8_t usbBuf[USB_FRAME_BYTES];
+
 
 
 
@@ -13,9 +17,32 @@ static NVT_NONCACHEABLE uint32_t g_PcmRxBuf[2][BUFF_LEN_1] = {0};
 static NVT_NONCACHEABLE DMA_DESC_T g_RxDesc[2] = {0};
 static volatile uint8_t g_RxBufIdx = 0;
 static volatile uint8_t g_NewFrame = 0;
-static NVT_NONCACHEABLE uint32_t g_AudioBuf[CAPTURE_SAMPLES];
-static volatile uint32_t g_AudioIndex = 0;
-static volatile uint8_t g_CaptureDone = 0;
+static volatile int32_t s24_probe=0;
+
+//Vcom globals defined
+
+STR_VCOM_LINE_CODING g_LineCoding = {115200, 0, 0, 8};
+uint16_t g_u16CtrlSignal = 0;
+
+#define RXBUFSIZE 512
+#define TXBUFSIZE 512
+
+static volatile uint8_t s_au8ComRbuf[RXBUFSIZE];
+volatile uint16_t g_u16ComRbytes = 0;
+volatile uint16_t g_u16ComRhead  = 0;
+volatile uint16_t g_u16ComRtail  = 0;
+
+static volatile uint8_t s_au8ComTbuf[TXBUFSIZE];
+volatile uint16_t g_u16ComTbytes = 0;
+volatile uint16_t g_u16ComThead  = 0;
+volatile uint16_t g_u16ComTtail  = 0;
+
+static uint8_t s_au8RxBuf[64] = {0};
+uint8_t *g_pu8RxBuf = 0;
+uint32_t g_u32RxSize = 0;
+uint32_t g_u32TxSize = 0;
+
+volatile int8_t g_i8BulkOutReady = 0;
 
 
 
@@ -43,26 +70,37 @@ static void SYS_Init(void)
     CLK_EnableModuleClock(GPIOH_MODULE);
     CLK_EnableModuleClock(GPIOI_MODULE);
     CLK_EnableModuleClock(GPIOJ_MODULE);
-
+	
+		 /* USB clock = APLL1 / 2 (same as example) */
+    CLK_EnableAPLL(CLK_APLLCTL_APLLSRC_HXT, FREQ_192MHZ, CLK_APLL1_SELECT);
+    CLK_SetModuleClock(USBD0_MODULE,
+                   CLK_USBSEL_USBSEL_APLL1_DIV2,
+                   CLK_USBDIV_USBDIV(2));			 
+		 //USB PHY 
+    SYS->USBPHY = (SYS->USBPHY & ~SYS_USBPHY_USBROLE_Msk)
+              | SYS_USBPHY_OTGPHYEN_Msk;
+		SET_USB_VBUS_PA12();
+    SET_USB_D_MINUS_PA13();
+    SET_USB_D_PLUS_PA14();
+    SET_USB_OTG_ID_PA15();
     /* I2S0 + PDMA clocks */
     CLK_EnableModuleClock(I2S0_MODULE);
     CLK_EnableModuleClock(PDMA0_MODULE);
+		
+		SET_USB_VBUS_PA12();
+    SET_USB_D_MINUS_PA13();
+    SET_USB_D_PLUS_PA14();
+    SET_USB_OTG_ID_PA15();
 
     /* Debug UART clock + pins */
     SetDebugUartCLK();
     SetDebugUartMFP();
 
-    /* === Pinmux for I2S0 to your mic pins ===
-       BCLK  -> PB.5
-       LRCK  -> PB.1
-       DI    -> PB.3
-    */
+
     SET_I2S0_BCLK_PB5();
     SET_I2S0_LRCK_PB1();
     SET_I2S0_DI_PB3();
-		SET_GPIO_PI11();
-		
-		GPIO_SetMode(PI, BIT11, GPIO_MODE_QUASI);
+
     SYS_LockReg();
 }
 
@@ -134,14 +172,48 @@ static void PDMA_Init_For_I2S0_RX(void)
 
     /* Enable PDMA0 IRQ in NVIC */
     NVIC_EnableIRQ(PDMA0_IRQn);
+		printf("came here\n");
 }
 
-/* ===== Main ===== */
+static void USB_Send(const uint8_t *buf, uint32_t len)
+{
+    while (len)
+    {
+        uint32_t pkt = (len > EP2_MAX_PKT_SIZE) ? EP2_MAX_PKT_SIZE : len;
+
+        /* Wait for previous IN transfer done */
+        while (g_u32TxSize);
+						if (g_u8Suspend){
+							 return;
+						}
+
+        USBD_MemCopy(
+            (uint8_t *)(USBD_BUF_BASE + USBD_GET_EP_BUF_ADDR(EP2)),
+            buf,
+            pkt
+        );
+
+        g_u32TxSize = pkt;
+        USBD_SET_PAYLOAD_LEN(EP2, pkt);
+
+        buf += pkt;
+        len -= pkt;
+    }
+  }
+
+
+
 int main(void)
 {
+		CLK_SysTickDelay(5000);
     SYS_Init();
     InitDebugUart();
+		USBD_Open(&gsInfo, VCOM_ClassRequest, NULL);
+		VCOM_Init();
+    USBD_Start();
+		NVIC_EnableIRQ(USBD_IRQn);
 
+    printf("I2S0 + PDMA RX (I2S microphone) demo\n");
 
     /* --- Configure I2S0 as MASTER, 48 kHz, 32-bit stereo --- */
     SYS_UnlockReg();
@@ -155,7 +227,7 @@ int main(void)
        - MASTER
        - 48 kHz sample rate
        - 32-bit data
-       - stereo (mic presents left/right slots; we’ll just read raw words)
+       - stereo (mic presents left/right slots; weï¿½ll just read raw words)
        - Philips I2S format
        I2S_Open will compute BCLKDIV for us.
     */
@@ -190,6 +262,7 @@ int main(void)
     I2S_ENABLE_RX(I2S0);
 		I2S_ENABLE_TX(I2S0);
 
+    printf("I2S0 + PDMA started. Capturing audio...\n\n");
 
 
 		//printf("%x\n", PDMA0->DSCT);
@@ -197,56 +270,57 @@ int main(void)
     uint32_t frameCount = 0;
 		//code for unlimited PCM values
 		int it=0;
-		//printf("%u", CAPTURE_SAMPLES);
-    g_AudioIndex = 0;   // make sure it's reset before the loop
-
-		while (1)
+    while (1)
 		{
-				// 1) If a new PDMA frame is ready AND we still have space, consume it
-				if (g_NewFrame && (g_AudioIndex < CAPTURE_SAMPLES))
+				/* Wait for a completed PDMA audio frame */
+			printf("DTR = %d\n", (g_u16CtrlSignal & 1));
+			CLK_SysTickDelay(1000);
+
+				if (!g_NewFrame)
+						continue;
+
+				/* Safely grab the completed buffer */
+				__disable_irq();
+				uint8_t buf = g_RxBufIdx ^ 1u;
+				g_NewFrame = 0;
+				__enable_irq();
+
+				/* Pack 24-bit PCM samples into USB buffer */
+				uint32_t idx = 0;
+				for (int i = 0; i < BUFF_LEN_1; i += 2)
 				{
-						__disable_irq();
-						uint8_t buf = g_RxBufIdx ^ 1u;
-						g_NewFrame = 0;
-						__enable_irq();
+						int32_t s24 = ((int32_t)g_PcmRxBuf[buf][i]) >> 8;
 
-						for (int i = 0; i < BUFF_LEN_1; i += 2)
-						{
-								uint32_t raw = g_PcmRxBuf[buf][i];
-								int32_t s24 = ((int32_t)raw) >> 8;
-
-								g_AudioBuf[g_AudioIndex] = s24;
-								g_AudioIndex++;
-
-								if (g_AudioIndex >= CAPTURE_SAMPLES)
-										break;
-						}
+						usbBuf[idx++] = (uint8_t)(s24);
+						usbBuf[idx++] = (uint8_t)(s24 >> 8);
+						usbBuf[idx++] = (uint8_t)(s24 >> 16);
 				}
 
-				// 2) Stop condition: buffer full
-				if (g_AudioIndex >= CAPTURE_SAMPLES)
+				/* Wait until previous USB IN transfer completes */
+				while (g_u32TxSize)
 				{
-						printf("capture done, samples: %u\n", g_AudioIndex);
-						break;
+						if (g_u8Suspend)   // USB suspended / unplugged
+								break;
 				}
 
-				// 3) Stop condition: button pressed
-				if ((PI->PIN & BIT11) == 0)
+				/* Send only if USB is active */
+				if (!g_u8Suspend && idx)
 				{
-						printf("button stop, samples: %u\n", g_AudioIndex);
-						break;
-				}
+						USBD_MemCopy(
+								(uint8_t *)(USBD_BUF_BASE + USBD_GET_EP_BUF_ADDR(EP2)),
+								usbBuf,
+								idx
+						);
 
-				// Otherwise: no frame yet, just loop and wait
+						g_u32TxSize = idx;
+						USBD_SET_PAYLOAD_LEN(EP2, idx);
+				}
 		}
-			//printf("came here\n");
-			//printf("%u", g_AudioIndex);
-			for (uint32_t i = 0; i < g_AudioIndex; i++)
-			{
-					printf("came here\n");
-					//printf("%ld\n", (long)g_AudioBuf[i]);
-					CLK_SysTickDelay(5000);
-			}
+
+
+			
+		
 
 }
+
 
